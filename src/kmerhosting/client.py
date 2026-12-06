@@ -134,7 +134,7 @@ class _DomainsResource(_Resource):
     def search(self, domains: "str | list[str]") -> Json:
         """Check availability and price of 1 to 20 domains.
 
-        Public endpoint on domain.kmerhosting.com: no API key is sent. Limited to 20 requests
+        Public endpoint on api.kmerhosting.com: no API key is sent. Limited to 20 requests
         per IP per minute (a bulk search counts once). Returns {"results": [...]}.
         """
         items = [domains] if isinstance(domains, str) else list(domains)
@@ -266,7 +266,7 @@ class KmerHostingClient:
         api_key: Optional[str] = None,
         base_url: str = "https://api.kmerhosting.com",
         timeout: float = 30.0,
-        domain_search_url: str = "https://domain.kmerhosting.com",
+        domain_search_url: str = "https://api.kmerhosting.com",
         max_attempts: int = 3,
         retry_base_delay: float = 0.5,
         retry_max_delay: float = 60.0,
