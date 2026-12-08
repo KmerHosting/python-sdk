@@ -36,4 +36,6 @@ This synchronous SDK uses Python's standard library and keeps API keys in memory
 Source: https://github.com/KmerHosting/python-sdk
 API documentation: https://api.kmerhosting.com/docs
 
-License: Apache-2.0.
+## License
+
+The KmerHosting Python SDK is free software under the [Apache License 2.0](https://github.com/KmerHosting/python-sdk/blob/main/LICENSE).
