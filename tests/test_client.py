@@ -3,7 +3,9 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from kmerhosting import KmerHostingClient, KmerHostingError, RateLimitError
+from pathlib import Path
+
+from kmerhosting import KmerHostingClient, KmerHostingError, RateLimitError, find_operation, operations, operations_by_tag
 
 
 ID = "22222222-2222-4222-8222-222222222222"
@@ -73,6 +75,12 @@ class ClientTests(unittest.TestCase):
             ("kvm.snapshots.update", "PATCH", f"/v1/kvm/instances/{ID}/snapshots/{RECORD_ID}", lambda: client.kvm.snapshots.update(ID, RECORD_ID, "renamed", None, "snapshot-update-1"), {"name": "renamed"}),
             ("kvm.snapshots.delete", "DELETE", f"/v1/kvm/instances/{ID}/snapshots/{RECORD_ID}", lambda: client.kvm.snapshots.delete(ID, RECORD_ID, "snapshot-delete-1"), None),
             ("kvm.snapshots.rollback", "POST", f"/v1/kvm/instances/{ID}/snapshots/rollback", lambda: client.kvm.snapshots.rollback(ID, RECORD_ID, "snapshot-rollback-1"), {"snapshotId": RECORD_ID}),
+            ("billing.orders.list", "GET", "/v1/billing/orders", lambda: client.billing.orders.list(), None),
+            ("billing.orders.pay", "POST", "/v1/billing/orders/pay", lambda: client.billing.orders.pay("pay-token", "order-pay-1"), {"token": "pay-token"}),
+            ("billing.recharges.list", "GET", "/v1/billing/recharges", lambda: client.billing.recharges.list(), None),
+            ("billing.recharges.create", "POST", "/v1/billing/recharges", lambda: client.billing.recharges.create(10, "notchpay", retry_of=[ID]), {"amountUsd": 10, "gateway": "notchpay", "retryOf": [ID]}),
+            ("billing.recharges.status", "GET", "/v1/billing/recharges/INV-1", lambda: client.billing.recharges.status("INV-1"), None),
+            ("billing.recharges.abandon", "POST", "/v1/billing/recharges/abandon", lambda: client.billing.recharges.abandon([ID]), {"topupIds": [ID]}),
         ]
 
         for name, method, path, invoke, expected_body in calls:
@@ -89,7 +97,7 @@ class ClientTests(unittest.TestCase):
                     if expected_body is not None:
                         self.assertEqual(json.loads(request.data.decode()), expected_body)
 
-        self.assertEqual(urlopen.call_count, 42)
+        self.assertEqual(urlopen.call_count, 48)
 
     @patch("kmerhosting.client.urllib.request.urlopen")
     def test_domain_search_uses_public_service_without_api_key(self, urlopen):
@@ -200,3 +208,56 @@ class RetryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperationTests(unittest.TestCase):
+    @patch("kmerhosting.client.urllib.request.urlopen")
+    def test_call_runs_any_operation_by_name(self, urlopen):
+        urlopen.return_value = FakeResponse()
+        client = KmerHostingClient(api_key="kh_live_test", base_url="https://example.test")
+
+        client.call("lxc.instances.read", params={"serviceId": "a b/c"})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.test/v1/lxc/instances/a%20b%2Fc")
+        self.assertIsNone(request.get_header("Idempotency-key"))
+
+        client.call("billing.orders.list", body={"status": "pending"})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.test/v1/billing/orders?status=pending")
+        self.assertIsNone(request.data)
+
+        client.call("billing.orders.pay", body={"token": "t"})
+        self.assertRegex(urlopen.call_args.args[0].get_header("Idempotency-key"), r"^[0-9a-f-]{36}$")
+
+        with self.assertRaisesRegex(ValueError, "the field token is required"):
+            client.call("billing.orders.pay")
+        with self.assertRaisesRegex(ValueError, "the path parameter serviceId is missing"):
+            client.call("lxc.instances.read")
+        with self.assertRaisesRegex(ValueError, "Unknown KmerHosting operation"):
+            client.call("no.such.operation")
+        self.assertEqual(urlopen.call_count, 3)
+
+    @patch("kmerhosting.client.urllib.request.urlopen")
+    def test_public_operations_and_files(self, urlopen):
+        response = FakeResponse()
+        response.read = lambda: b"%PDF-1.7"
+        urlopen.return_value = response
+        client = KmerHostingClient(api_key="kh_live_test", base_url="https://example.test")
+        client.call("health")
+        self.assertIsNone(urlopen.call_args.args[0].get_header("Authorization"))
+        pdf = client.call_raw("billing.documents.pdf", params={"documentId": "INV-1"})
+        self.assertEqual(pdf.body, b"%PDF-1.7")
+        self.assertEqual(urlopen.call_args.args[0].get_header("Authorization"), "Bearer kh_live_test")
+
+    def test_operation_table_matches_the_openapi_copy(self):
+        spec = json.loads((Path(__file__).resolve().parents[1] / "openapi" / "openapi.json").read_text())
+        in_spec = sorted(
+            f"{method.upper()} {path} {op.get('operationId')}"
+            for path, methods in spec["paths"].items()
+            for method, op in methods.items()
+            if method in ("get", "post", "put", "patch", "delete")
+        )
+        self.assertEqual(sorted(f"{op.method} {op.path} {op.id}" for op in operations()), in_spec)
+        self.assertIn("billing.orders.list", [op.name for op in operations_by_tag("billing")])
+        self.assertTrue(find_operation("billing.orders.pay").spends_credit)
+        self.assertFalse(find_operation("billing.recharges.create").spends_credit)

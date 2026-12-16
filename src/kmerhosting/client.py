@@ -10,9 +10,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .operations import Operation, find_operation
 
 
 Json = Mapping[str, Any]
@@ -258,6 +261,128 @@ class _KvmResource(_Resource):
         return self._client._mutate("POST", f"/v1/kvm/instances/{_encode(service_id)}/keep-service", {}, idempotency_key)
 
 
+class _OrdersResource(_Resource):
+    def list(self) -> Json:
+        """Pending orders, each with its payment link, until paid or failed after 14 days."""
+        return self._client.call("billing.orders.list")
+
+    def pay(self, token: str, idempotency_key: Optional[str] = None) -> Json:
+        """Pays a pending order from the account credit. Needs the ``orders:write`` scope."""
+        return self._client.call("billing.orders.pay", body={"token": token}, idempotency_key=idempotency_key)
+
+
+class _RechargesResource(_Resource):
+    def list(self) -> Json:
+        """Credit recharges, failed ones included."""
+        return self._client.call("billing.recharges.list")
+
+    def create(
+        self,
+        amount_usd: "float | str",
+        gateway: str,
+        retry_of: Optional[Sequence[str]] = None,
+        continue_url: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Json:
+        """Starts a recharge (``camerpay``, ``paypal``, ``notchpay``, ``camerpay_momo``) and returns its
+        payment link. ``retry_of`` lists the failed recharges it replaces."""
+        body: Dict[str, Any] = {"amountUsd": amount_usd, "gateway": gateway}
+        if retry_of:
+            body["retryOf"] = list(retry_of)
+        if continue_url:
+            body["continueUrl"] = continue_url
+        return self._client.call("billing.recharges.create", body=body, idempotency_key=idempotency_key)
+
+    def status(self, invoice_id: str) -> Json:
+        return self._client.call("billing.recharges.status", params={"invoiceId": invoice_id})
+
+    def abandon(self, topup_ids: Sequence[str], idempotency_key: Optional[str] = None) -> Json:
+        """Marks failed recharges abandoned."""
+        return self._client.call("billing.recharges.abandon", body={"topupIds": list(topup_ids)}, idempotency_key=idempotency_key)
+
+
+class _BillingResource(_Resource):
+    def __init__(self, client: "KmerHostingClient") -> None:
+        super().__init__(client)
+        self.orders = _OrdersResource(client)
+        self.recharges = _RechargesResource(client)
+
+
+@dataclass
+class RawResponse:
+    """An answer as it came, for files such as invoice PDFs."""
+
+    status: int
+    content_type: Optional[str]
+    request_id: Optional[str]
+    body: bytes
+
+
+@dataclass
+class BuiltRequest:
+    method: str
+    path: str
+    query: List[Tuple[str, str]]
+    body: Optional[Dict[str, Any]]
+    idempotency_key: Optional[str]
+    public: bool
+
+
+def _query_values(value: Any) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [item for entry in value for item in _query_values(entry)]
+    if isinstance(value, bool):
+        return ["true" if value else "false"]
+    if isinstance(value, (dict, Mapping)):
+        return [json.dumps(value)]
+    return [str(value)]
+
+
+def build_request(
+    name: str,
+    params: Optional[Mapping[str, Any]] = None,
+    query: Optional[Mapping[str, Any]] = None,
+    body: Optional[Mapping[str, Any]] = None,
+    idempotency_key: Optional[str] = None,
+) -> BuiltRequest:
+    """The request of an operation. Missing path parameters and required fields raise ``ValueError``
+    before anything is sent."""
+    op: Optional[Operation] = find_operation(name)
+    if op is None:
+        raise ValueError(f"Unknown KmerHosting operation: {name}.")
+    path = op.path
+    for param in op.params:
+        value = (params or {}).get(param)
+        if value is None or str(value) == "":
+            raise ValueError(f"{op.name}: the path parameter {param} is missing.")
+        path = path.replace("{" + param + "}", _encode(str(value)))
+    get = op.method in ("GET", "HEAD")
+    members: Dict[str, Any] = dict(query or {})
+    payload: Optional[Dict[str, Any]] = None
+    if get:
+        members.update(body or {})
+    else:
+        payload = dict(body or {})
+    holder = members if get else payload or {}
+    for field in op.fields:
+        if field["required"] and holder.get(field["name"]) is None:
+            raise ValueError(f"{op.name}: the field {field['name']} is required.")
+    for field in op.query:
+        if field["required"] and members.get(field["name"]) is None:
+            raise ValueError(f"{op.name}: the query member {field['name']} is required.")
+    pairs = [(key, item) for key, value in members.items() for item in _query_values(value)]
+    return BuiltRequest(
+        method=op.method,
+        path=path,
+        query=pairs,
+        body=payload,
+        idempotency_key=(idempotency_key or str(uuid.uuid4())) if op.write else None,
+        public=op.public,
+    )
+
+
 class KmerHostingClient:
     """A synchronous client. It never stores or logs API credentials."""
 
@@ -290,6 +415,38 @@ class KmerHostingClient:
         self.hosting = _HostingResource(self)
         self.lxc = _LxcResource(self)
         self.kvm = _KvmResource(self)
+        self.billing = _BillingResource(self)
+
+    def call(
+        self,
+        name: str,
+        params: Optional[Mapping[str, Any]] = None,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Optional[Mapping[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Json:
+        """Runs any operation of the API by its name or ``operationId``.
+
+        For a ``GET``, members of ``body`` go to the query. A change gets an ``Idempotency-Key``
+        unless you pass your own. The full list of operations is in the API reference:
+        https://api.kmerhosting.com/docs
+        """
+        return self._decode(self.call_raw(name, params, query, body, idempotency_key).body)
+
+    def call_raw(
+        self,
+        name: str,
+        params: Optional[Mapping[str, Any]] = None,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Optional[Mapping[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> RawResponse:
+        """Like :meth:`call`, but returns the answer as it came, for files such as invoice PDFs."""
+        request = build_request(name, params, query, body, idempotency_key)
+        path = request.path
+        if request.query:
+            path += "?" + urllib.parse.urlencode(request.query)
+        return self._send(request.method, path, request.body, request.idempotency_key, authenticated=not request.public)
 
     def _mutate(self, method: str, path: str, body: Optional[Mapping[str, Any]], idempotency_key: Optional[str]) -> Json:
         return self._request(method, path, body, idempotency_key or str(uuid.uuid4()))
@@ -303,6 +460,17 @@ class KmerHostingClient:
         base_url: Optional[str] = None,
         authenticated: bool = True,
     ) -> Json:
+        return self._decode(self._send(method, path, body, idempotency_key, base_url, authenticated).body)
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Mapping[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        authenticated: bool = True,
+    ) -> RawResponse:
         headers = {"Accept": "application/json"}
         if authenticated:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -319,7 +487,13 @@ class KmerHostingClient:
             request = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    return self._decode(response.read())
+                    response_headers = getattr(response, "headers", {}) or {}
+                    return RawResponse(
+                        status=getattr(response, "status", 200),
+                        content_type=response_headers.get("Content-Type"),
+                        request_id=response_headers.get("X-Request-Id"),
+                        body=response.read(),
+                    )
             except urllib.error.HTTPError as error:
                 payload = self._decode(error.read())
                 if error.code in _RETRYABLE_STATUSES and attempt < self.max_attempts:
