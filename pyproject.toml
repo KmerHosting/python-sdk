@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kmerhosting-sdk"
-version = "0.4.0"
+version = "0.5.0"
 description = "Official Python SDK for the KmerHosting API"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -27,3 +27,6 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+kmerhosting = ["operations.json", "py.typed"]
