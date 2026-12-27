@@ -5,7 +5,16 @@ from urllib.error import HTTPError
 
 from pathlib import Path
 
-from kmerhosting import KmerHostingClient, KmerHostingError, RateLimitError, find_operation, operations, operations_by_tag
+from kmerhosting import (
+    FREE_PLAN_DASHBOARD_ONLY,
+    KmerHostingClient,
+    KmerHostingError,
+    RateLimitError,
+    __version__,
+    find_operation,
+    operations,
+    operations_by_tag,
+)
 
 
 ID = "22222222-2222-4222-8222-222222222222"
@@ -62,6 +71,7 @@ class ClientTests(unittest.TestCase):
             ("lxc.terminal", "POST", f"/v1/lxc/instances/{ID}/terminal-ticket", lambda: client.lxc.create_terminal_ticket(ID, "lxc-terminal-1"), {}),
             ("lxc.auto-renew", "PUT", f"/v1/lxc/instances/{ID}/auto-renew", lambda: client.lxc.set_auto_renew(ID, True, "lxc-auto-renew-1"), {"enabled": True}),
             ("lxc.billing-period", "PUT", f"/v1/lxc/instances/{ID}/billing-period", lambda: client.lxc.set_billing_period(ID, 3, "lxc-billing-1"), {"billingMonths": 3}),
+            ("lxc.usage", "GET", "/v1/lxc/usage", lambda: client.lxc.usage(), None),
             ("kvm.list", "GET", "/v1/kvm/instances", lambda: client.kvm.list(), None),
             ("kvm.get", "GET", f"/v1/kvm/instances/{ID}", lambda: client.kvm.get(ID), None),
             ("kvm.action", "POST", f"/v1/kvm/instances/{ID}/actions", lambda: client.kvm.action(ID, "restart", "kvm-action-1"), {"action": "restart"}),
@@ -90,6 +100,7 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(request.get_method(), method)
                 self.assertEqual(request.full_url, f"https://example.test{path}")
                 self.assertEqual(request.get_header("Authorization"), "Bearer kh_live_test")
+                self.assertEqual(request.get_header("User-agent"), "kmerhosting-python/0.6.0")
                 if method == "GET":
                     self.assertIsNone(request.get_header("Idempotency-key"))
                 else:
@@ -97,7 +108,7 @@ class ClientTests(unittest.TestCase):
                     if expected_body is not None:
                         self.assertEqual(json.loads(request.data.decode()), expected_body)
 
-        self.assertEqual(urlopen.call_count, 48)
+        self.assertEqual(urlopen.call_count, 49)
 
     @patch("kmerhosting.client.urllib.request.urlopen")
     def test_domain_search_uses_public_service_without_api_key(self, urlopen):
@@ -128,6 +139,19 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "insufficient_scope")
         self.assertEqual(raised.exception.request_id, "request-1")
         self.assertEqual(str(raised.exception), "The scope is missing.")
+
+    @patch("kmerhosting.client.urllib.request.urlopen")
+    def test_free_plans_stay_in_the_dashboard(self, urlopen):
+        payload = {"error": {"code": "free_plan_dashboard_only", "message": "Free plans are managed in the Dashboard."}}
+        urlopen.side_effect = _http_error(403, payload=payload)
+        client = KmerHostingClient(api_key="kh_live_test", base_url="https://example.test")
+
+        with self.assertRaises(KmerHostingError) as raised:
+            client.lxc.set_auto_renew(ID, True)
+        self.assertEqual(raised.exception.status, 403)
+        self.assertEqual(raised.exception.code, FREE_PLAN_DASHBOARD_ONLY)
+        self.assertNotIsInstance(raised.exception, RateLimitError)
+        self.assertEqual(urlopen.call_count, 1)
 
     @patch("kmerhosting.client.urllib.request.urlopen")
     def test_generates_idempotency_key_when_omitted(self, urlopen):
@@ -194,6 +218,29 @@ class RetryTests(unittest.TestCase):
         self.assertIsInstance(raised.exception, KmerHostingError)
 
     @patch("kmerhosting.client.urllib.request.urlopen")
+    def test_operation_quota_is_not_retried_and_carries_retry_after(self, urlopen):
+        payload = {"error": {"code": "operation_quota_exceeded", "message": "Daily quota reached.", "request_id": "r2"}}
+        urlopen.side_effect = lambda *a, **k: (_ for _ in ()).throw(_http_error(429, {"Retry-After": "3600"}, payload))
+        with self.assertRaises(RateLimitError) as raised:
+            self.make().call("billing.orders.pay", body={"token": "t"})
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(self.waits, [])
+        self.assertEqual(raised.exception.code, "operation_quota_exceeded")
+        self.assertTrue(raised.exception.quota_exceeded)
+        self.assertEqual(raised.exception.retry_after, 3600.0)
+        self.assertEqual(raised.exception.request_id, "r2")
+
+    @patch("kmerhosting.client.urllib.request.urlopen")
+    def test_does_not_wait_longer_than_retry_max_delay(self, urlopen):
+        urlopen.side_effect = lambda *a, **k: (_ for _ in ()).throw(_http_error(429, {"Retry-After": "120"}))
+        with self.assertRaises(RateLimitError) as raised:
+            self.make().account.get()
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(self.waits, [])
+        self.assertFalse(raised.exception.quota_exceeded)
+        self.assertEqual(raised.exception.retry_after, 120.0)
+
+    @patch("kmerhosting.client.urllib.request.urlopen")
     def test_does_not_retry_other_errors_and_can_be_disabled(self, urlopen):
         urlopen.side_effect = _http_error(403, payload={"error": {"code": "insufficient_scope", "message": "no"}})
         with self.assertRaises(KmerHostingError):
@@ -205,9 +252,6 @@ class RetryTests(unittest.TestCase):
             self.make(max_attempts=1).account.get()
         self.assertEqual(urlopen.call_count, 1)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class OperationTests(unittest.TestCase):
@@ -261,3 +305,19 @@ class OperationTests(unittest.TestCase):
         self.assertIn("billing.orders.list", [op.name for op in operations_by_tag("billing")])
         self.assertTrue(find_operation("billing.orders.pay").spends_credit)
         self.assertFalse(find_operation("billing.recharges.create").spends_credit)
+
+    def test_operations_kept_in_the_dashboard_are_gone(self):
+        self.assertEqual(len(operations()), 231)
+        for name in ("referral.attach", "support.tickets.rate", "billing.refunds.create", "partner.activate", "affiliate.payouts.request"):
+            with self.subTest(name=name):
+                self.assertIsNone(find_operation(name))
+        usage = find_operation("lxc.usage")
+        self.assertEqual((usage.method, usage.path, usage.scope), ("GET", "/v1/lxc/usage", "lxc:read"))
+        self.assertIsNotNone(find_operation("billing.refunds.list"))
+
+    def test_version(self):
+        self.assertEqual(__version__, "0.6.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

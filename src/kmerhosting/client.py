@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .operations import Operation, find_operation
 
+__version__ = "0.6.0"
+USER_AGENT = f"kmerhosting-python/{__version__}"
 
 Json = Mapping[str, Any]
 
@@ -33,7 +35,12 @@ class KmerHostingError(RuntimeError):
 
 
 class RateLimitError(KmerHostingError):
-    """HTTP 429. ``retry_after`` is the server-suggested wait in seconds, when sent."""
+    """HTTP 429. ``retry_after`` is the server-suggested wait in seconds, when sent.
+
+    ``code`` is ``rate_limit_exceeded`` for the per-minute request allowance, or
+    ``operation_quota_exceeded`` when the account used up its quota for one operation;
+    ``quota_exceeded`` tells the second apart. A quota is not retried automatically.
+    """
 
     def __init__(
         self,
@@ -50,8 +57,24 @@ class RateLimitError(KmerHostingError):
         self.limit = limit
         self.remaining = remaining
 
+    @property
+    def quota_exceeded(self) -> bool:
+        """The account used up its quota for this operation; wait ``retry_after`` seconds."""
+        return self.code == OPERATION_QUOTA_EXCEEDED
+
 
 _RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+OPERATION_QUOTA_EXCEEDED = "operation_quota_exceeded"
+FREE_PLAN_DASHBOARD_ONLY = "free_plan_dashboard_only"
+
+
+def _error_code(payload: Any) -> Optional[str]:
+    if not isinstance(payload, Mapping):
+        return None
+    details = payload.get("error")
+    if isinstance(details, Mapping):
+        details = details.get("code")
+    return str(details) if details else None
 
 
 def _parse_retry_after(value: Optional[str]) -> Optional[float]:
@@ -228,6 +251,10 @@ class _LxcResource(_Resource):
 
     def set_billing_period(self, service_id: str, billing_months: int, idempotency_key: Optional[str] = None) -> Json:
         return self._client._mutate("PUT", f"/v1/lxc/instances/{_encode(service_id)}/billing-period", {"billingMonths": billing_months}, idempotency_key)
+
+    def usage(self) -> Json:
+        """Last saved usage of each VPS of the account: processor, memory, disk and traffic."""
+        return self._client.call("lxc.usage")
 
 
 class _KvmResource(_Resource):
@@ -471,7 +498,7 @@ class KmerHostingClient:
         base_url: Optional[str] = None,
         authenticated: bool = True,
     ) -> RawResponse:
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         if authenticated:
             headers["Authorization"] = f"Bearer {self.api_key}"
         data = None
@@ -496,13 +523,20 @@ class KmerHostingClient:
                     )
             except urllib.error.HTTPError as error:
                 payload = self._decode(error.read())
-                if error.code in _RETRYABLE_STATUSES and attempt < self.max_attempts:
-                    self._sleep(self._retry_delay(attempt, _parse_retry_after(error.headers.get("Retry-After"))))
+                retry_after = _parse_retry_after(error.headers.get("Retry-After"))
+                if error.code in _RETRYABLE_STATUSES and attempt < self.max_attempts and self._should_retry(payload, retry_after):
+                    self._sleep(self._retry_delay(attempt, retry_after))
                     attempt += 1
                     continue
                 raise self._error_for(error, payload) from error
             except urllib.error.URLError as error:
                 raise KmerHostingError("Unable to reach the KmerHosting API.", 0, "connection_failed") from error
+
+    def _should_retry(self, payload: Any, retry_after: Optional[float]) -> bool:
+        # An operation quota lasts hours, and a wait longer than retry_max_delay would fail again.
+        if _error_code(payload) == OPERATION_QUOTA_EXCEEDED:
+            return False
+        return retry_after is None or retry_after <= self.retry_max_delay
 
     def _retry_delay(self, attempt: int, retry_after: Optional[float]) -> float:
         if retry_after is not None:
