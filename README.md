@@ -20,10 +20,9 @@
 
 ---
 
-The official Python client for the [KmerHosting API](https://api.kmerhosting.com/docs). Everything
-a customer can do in the KmerHosting Dashboard for their own account: account, support, billing,
-credit recharges and pending orders, Domains, Email Hosting, Shared Hosting, LXC and KVM servers,
-the partner, reseller and affiliate programs. Synchronous, standard library only.
+The official Python client for the [KmerHosting API](https://api.kmerhosting.com/docs). Manage your
+KmerHosting services from Python: domains, DNS, email, hosting, VPS, billing and support. Some actions
+stay in the Dashboard on purpose. Synchronous, standard library only.
 
 ## Install
 
@@ -46,8 +45,8 @@ ticket = client.call("support.tickets.create", body={"subject": "DNS", "message"
 instance = client.call("lxc.instances.read", params={"serviceId": "8c1f0d4e-..."})
 ```
 
-- **Typed methods:** `account`, `services`, `domains` (DNS, search), `email`, `hosting`, `lxc`,
-  `kvm` and `billing`.
+- **Typed methods:** `account`, `services`, `domains` (DNS, search), `email`, `hosting`, `lxc`
+  (with `usage()`), `kvm` and `billing`.
 - **Every operation:** `client.call(name, params=, query=, body=)` runs any operation by its name or
   `operationId`; `operations_by_tag("billing")` lists them. The full list, with fields and scopes,
   is in the [API reference](https://api.kmerhosting.com/docs).
@@ -66,14 +65,48 @@ instance = client.call("lxc.instances.read", params={"serviceId": "8c1f0d4e-..."
 - **Recharges:** `client.billing.recharges.create(10, "notchpay")` returns the payment link.
   `retry_of=[id]` retries failed recharges, `client.billing.recharges.abandon([id])` drops them.
 
+## Limits
+
+The API manages the services you already have. Some actions stay in the Dashboard on purpose, and
+some operations are capped per account:
+
+- **Dashboard only:** account security (password, two-step sign-in, sessions, API keys, account
+  deletion), refund requests, payouts, referral codes, partner activation and support ratings have
+  no operation. Free plans and the Free VPS are ordered in the Dashboard: a purchase that names a
+  free plan raises `KmerHostingError` with status `403` and code `free_plan_dashboard_only`
+  (`kmerhosting.FREE_PLAN_DASHBOARD_ONLY`). Free hosting and a Free VPS are read-only through the
+  API; free hosting can still be upgraded, cancelled or kept, and other changes to it answer the
+  same `403`.
+- **Quotas:** operations that create services, spend credit, send emails, open tickets or change
+  credentials are capped per account, for all its keys together (for example 10 new services a
+  day, 5 recharges an hour, 3 support tickets a day). Past the cap the API answers `429` with code
+  `operation_quota_exceeded` and a `Retry-After` header (an hour or a day). The SDK does not retry
+  it: `RateLimitError.quota_exceeded` is `True` and `retry_after` gives the seconds to wait. The
+  answer is kept for its `Idempotency-Key`, so try again later with a new key (the SDK makes one
+  for each call unless you pass your own).
+
+```python
+from kmerhosting import KmerHostingError, RateLimitError
+
+try:
+    client.billing.orders.pay(token)
+except RateLimitError as error:
+    if error.quota_exceeded:
+        print(f"Quota reached, try again in {error.retry_after} seconds.")
+except KmerHostingError as error:
+    if error.code == "free_plan_dashboard_only":
+        print("Manage this free plan in the Dashboard.")
+```
+
 ## Errors and retries
 
 - **Errors:** `KmerHostingError` carries `status`, `code` (such as `insufficient_scope` or
   `insufficient_credit`), the message and `request_id`. A missing path parameter or required field
   raises `ValueError` before anything is sent.
-- **Retries:** `429`, `502`, `503` and `504` are retried 3 times with backoff, honoring
-  `Retry-After`; a change keeps the same `Idempotency-Key`. `RateLimitError` adds `retry_after`.
-  `max_attempts=1` turns retries off.
+- **Retries:** `429`, `502`, `503` and `504` are tried 3 times in all with backoff, honoring
+  `Retry-After`; a change keeps the same `Idempotency-Key`. An operation quota, or a `Retry-After`
+  longer than `retry_max_delay` (60 seconds by default), is raised at once. `RateLimitError` adds
+  `retry_after`, `limit`, `remaining` and `quota_exceeded`. `max_attempts=1` turns retries off.
 - **Keys:** kept in memory only, never logged.
 
 ## Development
