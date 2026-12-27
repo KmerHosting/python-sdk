@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- Follows the API anti-abuse limits: 231 operations. Support ticket rating, referral attach, refund requests, partner activation and affiliate payout requests are no longer offered through the API.
+- New LXC usage read (`GET /v1/lxc/usage`): the last saved measure and the traffic of the current billing period of each server.
+- A `429 operation_quota_exceeded` answer is not retried automatically; its `Retry-After` is kept on the error. Free plans are refused through the API (`403 free_plan_dashboard_only`).
+
 ## 0.5.0
 
 - Every operation of the API (235): `client.call(name, params=, query=, body=)` and `client.call_raw` for files, with `operations()`, `find_operation()`, `operations_by_tag()` and `Operation.spends_credit`.
