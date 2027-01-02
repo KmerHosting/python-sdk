@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .operations import Operation, find_operation
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 USER_AGENT = f"kmerhosting-python/{__version__}"
 
 Json = Mapping[str, Any]

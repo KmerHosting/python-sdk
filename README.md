@@ -41,7 +41,7 @@ client = KmerHostingClient()  # reads KMERHOSTING_API_KEY
 
 services = client.services.list()
 orders = client.billing.orders.list()
-ticket = client.call("support.tickets.create", body={"subject": "DNS", "message": "Hello"})
+ticket = client.call("support.tickets.create", body={"recipient": "support@kmerhosting.com", "subject": "DNS", "message": "Hello"})
 instance = client.call("lxc.instances.read", params={"serviceId": "8c1f0d4e-..."})
 ```
 

@@ -100,7 +100,7 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(request.get_method(), method)
                 self.assertEqual(request.full_url, f"https://example.test{path}")
                 self.assertEqual(request.get_header("Authorization"), "Bearer kh_live_test")
-                self.assertEqual(request.get_header("User-agent"), "kmerhosting-python/0.6.0")
+                self.assertEqual(request.get_header("User-agent"), "kmerhosting-python/0.7.0")
                 if method == "GET":
                     self.assertIsNone(request.get_header("Idempotency-key"))
                 else:
@@ -307,7 +307,7 @@ class OperationTests(unittest.TestCase):
         self.assertFalse(find_operation("billing.recharges.create").spends_credit)
 
     def test_operations_kept_in_the_dashboard_are_gone(self):
-        self.assertEqual(len(operations()), 231)
+        self.assertEqual(len(operations()), 240)
         for name in ("referral.attach", "support.tickets.rate", "billing.refunds.create", "partner.activate", "affiliate.payouts.request"):
             with self.subTest(name=name):
                 self.assertIsNone(find_operation(name))
@@ -316,7 +316,7 @@ class OperationTests(unittest.TestCase):
         self.assertIsNotNone(find_operation("billing.refunds.list"))
 
     def test_version(self):
-        self.assertEqual(__version__, "0.6.0")
+        self.assertEqual(__version__, "0.7.0")
 
 
 if __name__ == "__main__":
