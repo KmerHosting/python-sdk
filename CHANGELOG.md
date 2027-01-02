@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0
+
+- Follows the API: 240 operations. New for LXC servers: daily backups (`lxc.backups.list`, `quote`, `enable`, `disable`, `run`, `restore`) and rescue mode (`lxc.rescue.read`, `start`, `leave`).
+- `support.tickets.create` takes a `priority` (`low`, `medium` or `high`) and the `serviceId` of the service concerned. `recipient` is documented as required.
+
 ## 0.6.0
 
 - Follows the API anti-abuse limits: 231 operations. Support ticket rating, referral attach, refund requests, partner activation and affiliate payout requests are no longer offered through the API.
